@@ -10,9 +10,12 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Runtime logs and temporary TTS audio
+# Runtime logs, local models, notes, screenshots, and temporary TTS audio
 jarvis.log*
 *.mp3
+models/
+notes/
+screenshots/
 
 # Android build outputs and downloaded offline speech model
 android/.gradle/

@@ -1,19 +1,22 @@
-"""JARVIS - Production-ready Windows desktop voice assistant."""
+"""JARVIS - Production-ready Windows desktop voice assistant (Online + Offline Hybrid)."""
 
 from __future__ import annotations
 
 import asyncio
 import ctypes
+import json
 import logging
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
 import webbrowser
+from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -22,8 +25,12 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import edge_tts
 import psutil
 import pyautogui
+import pygetwindow as gw
 import pygame
+import pyperclip
+import pyttsx3
 import speech_recognition as sr
+import vosk
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -31,28 +38,33 @@ from google.genai import types
 BASE_DIR = Path(__file__).resolve().parent
 ENV_PATH = BASE_DIR / ".env"
 LOG_PATH = BASE_DIR / "jarvis.log"
+VOSK_MODEL_DIR = BASE_DIR / "models" / "vosk-model-small-en-us-0.15"
+NOTES_DIR = BASE_DIR / "notes"
+SCREENSHOTS_DIR = BASE_DIR / "screenshots"
 
 WAKE_WORD = "jarvis"
 TTS_VOICE = "en-US-ChristopherNeural"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 FALLBACK_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
-# Prevent FailSafeException if the cursor rests at screen corner (0, 0) during media keys.
+# Prevent FailSafeException if the cursor rests at screen corner (0, 0) during automation.
 pyautogui.FAILSAFE = False
+pyautogui.PAUSE = 0.05
 
 SYSTEM_INSTRUCTION = (
-    "You are JARVIS, a helpful, intelligent Windows desktop voice assistant. "
+    "You are JARVIS, a helpful, intelligent Windows desktop voice assistant with full local PC control. "
     "Your responses will be spoken aloud through text-to-speech. "
     "Keep every reply concise (1 to 3 short sentences). "
     "Use plain conversational text only with NO markdown symbols, asterisks, bullet points, "
     "backticks, or emojis. "
-    "Use your available local PC control tools whenever the user asks to open applications, "
-    "search the web, control media or volume, check system status, or lock the computer."
+    "Use your available local PC control tools whenever the user asks to open apps, open browser tabs "
+    "or windows, navigate websites, type or send text messages, manage windows, take screenshots, "
+    "create notes, search the web, control media or volume, check system status, or lock the PC."
 )
 
 
 def setup_logging() -> logging.Logger:
-    """Configure rotating file logging (and console logging when stdout/stderr exist)."""
+    """Configure rotating file logging (and console logging when stderr exists)."""
     logger = logging.getLogger("jarvis")
     if logger.handlers:
         return logger
@@ -77,8 +89,24 @@ def setup_logging() -> logging.Logger:
 logger = setup_logging()
 
 
+def is_offline_forced() -> bool:
+    """Return True if JARVIS_OFFLINE_ONLY is enabled in environment."""
+    return os.getenv("JARVIS_OFFLINE_ONLY", "").strip().lower() in {"1", "true", "yes"}
+
+
+def is_online(timeout: float = 1.0) -> bool:
+    """Check quickly whether internet access to Google endpoints is reachable."""
+    if is_offline_forced():
+        return False
+    try:
+        with socket.create_connection(("generativelanguage.googleapis.com", 443), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 # ---------------------------------------------------------------------------
-# Local PC Control Tools (Gemini Function Calling)
+# Local PC & Laptop Automation Tools
 # ---------------------------------------------------------------------------
 
 def _resolve_chrome_executable() -> str | None:
@@ -122,10 +150,58 @@ def _launch_detached(cmd: list[str]) -> None:
     )
 
 
-def open_application(app_name: str) -> str:
-    """Open a common Windows application by name.
+def _focus_window_by_keyword(keyword: str) -> bool:
+    """Bring the first visible window matching keyword to the foreground."""
+    try:
+        matches = [
+            win
+            for win in gw.getAllWindows()
+            if win.title and keyword.lower() in win.title.lower()
+        ]
+        if not matches:
+            return False
+        target = matches[0]
+        if target.isMinimized:
+            target.restore()
+        target.activate()
+        time.sleep(0.25)
+        return True
+    except Exception:
+        return False
 
-    Supported apps: Notepad, Calculator, Chrome, VS Code, File Explorer, Terminal.
+
+def _ensure_browser_focused(prefer_chrome: bool = True) -> bool:
+    """Focus an open browser window, or launch Chrome if none is open."""
+    keywords = ["google chrome", "chrome", "microsoft edge", "edge", "firefox", "brave"]
+    if not prefer_chrome:
+        keywords = ["microsoft edge", "google chrome", "chrome", "firefox", "brave"]
+
+    for kw in keywords:
+        if _focus_window_by_keyword(kw):
+            return True
+
+    chrome_exe = _resolve_chrome_executable()
+    if chrome_exe:
+        _launch_detached([chrome_exe])
+        time.sleep(1.2)
+        _focus_window_by_keyword("chrome")
+        return True
+
+    try:
+        os.startfile("msedge")
+        time.sleep(1.2)
+        _focus_window_by_keyword("edge")
+        return True
+    except OSError:
+        return False
+
+
+def open_application(app_name: str) -> str:
+    """Open a Windows application by name.
+
+    Supported apps include Notepad, Calculator, Chrome, Edge, VS Code, File Explorer,
+    Terminal, PowerShell, Command Prompt, Paint, Task Manager, Settings, Word, Excel,
+    WhatsApp, and Spotify.
 
     Args:
         app_name: Name of the application to open.
@@ -139,6 +215,8 @@ def open_application(app_name: str) -> str:
         "chrome": "chrome",
         "google chrome": "chrome",
         "browser": "chrome",
+        "edge": "edge",
+        "microsoft edge": "edge",
         "vs code": "vscode",
         "vscode": "vscode",
         "visual studio code": "vscode",
@@ -151,13 +229,22 @@ def open_application(app_name: str) -> str:
         "powershell": "powershell",
         "command prompt": "cmd",
         "cmd": "cmd",
+        "paint": "paint",
+        "mspaint": "paint",
+        "task manager": "taskmgr",
+        "settings": "settings",
+        "windows settings": "settings",
+        "word": "winword",
+        "excel": "excel",
+        "whatsapp": "whatsapp",
+        "spotify": "spotify",
     }
 
     target = app_aliases.get(normalized)
     if target is None:
         return (
-            f"Application '{app_name}' is not in the supported list "
-            "(Notepad, Calculator, Chrome, VS Code, File Explorer, Terminal)."
+            f"Application '{app_name}' is not recognized. Try Notepad, Calculator, Chrome, "
+            "Edge, VS Code, File Explorer, Terminal, Paint, Settings, Task Manager, or WhatsApp."
         )
 
     try:
@@ -171,6 +258,8 @@ def open_application(app_name: str) -> str:
                 _launch_detached([chrome_exe])
             else:
                 os.startfile("chrome")
+        elif target == "edge":
+            os.startfile("msedge")
         elif target == "vscode":
             vscode_exe = _resolve_vscode_executable()
             if not vscode_exe:
@@ -185,12 +274,250 @@ def open_application(app_name: str) -> str:
             _launch_detached(["powershell.exe"])
         elif target == "cmd":
             _launch_detached(["cmd.exe"])
+        elif target == "paint":
+            _launch_detached(["mspaint.exe"])
+        elif target == "taskmgr":
+            _launch_detached(["taskmgr.exe"])
+        elif target == "settings":
+            os.startfile("ms-settings:")
+        elif target == "winword":
+            os.startfile("winword")
+        elif target == "excel":
+            os.startfile("excel")
+        elif target == "whatsapp":
+            try:
+                os.startfile("whatsapp:")
+            except OSError:
+                webbrowser.open("https://web.whatsapp.com", new=2)
+        elif target == "spotify":
+            os.startfile("spotify:")
 
         logger.info("Opened application: %s (%s)", app_name, target)
         return f"Opened {app_name}."
     except OSError as exc:
         logger.exception("Failed to open application %s", app_name)
         return f"Failed to open {app_name}: {exc}"
+
+
+def _normalize_url(target: str) -> str:
+    """Turn a website name or domain into a full HTTPS URL."""
+    cleaned = target.strip()
+    shortcuts = {
+        "youtube": "https://www.youtube.com",
+        "gmail": "https://mail.google.com",
+        "google": "https://www.google.com",
+        "github": "https://github.com",
+        "whatsapp": "https://web.whatsapp.com",
+        "whatsapp web": "https://web.whatsapp.com",
+        "chatgpt": "https://chatgpt.com",
+    }
+    lowered = cleaned.lower()
+    if lowered in shortcuts:
+        return shortcuts[lowered]
+    if lowered.startswith(("http://", "https://")):
+        return cleaned
+    if "." in cleaned and " " not in cleaned:
+        return f"https://{cleaned}"
+    return f"https://www.google.com/search?q={urllib.parse.quote_plus(cleaned)}"
+
+
+def browser_action(action: str, target: str = "") -> str:
+    """Control Chrome or the default web browser (tabs, windows, navigation).
+
+    Supported actions:
+    - 'new_tab': Open a new browser tab (optionally navigating to target URL/site).
+    - 'new_window': Open a new browser window (optionally opening target URL/site).
+    - 'incognito': Open a new incognito / private browser window.
+    - 'close_tab': Close the current browser tab.
+    - 'reopen_tab': Reopen the last closed browser tab.
+    - 'next_tab': Switch to the next browser tab.
+    - 'previous_tab': Switch to the previous browser tab.
+    - 'refresh': Reload the active browser tab.
+    - 'open_url': Open a website or URL in a new tab.
+
+    Args:
+        action: Browser action to perform.
+        target: Optional website name, URL, or query to open in the tab/window.
+    """
+    normalized = action.strip().lower().replace("-", "_").replace(" ", "_")
+
+    if normalized in {"open_url", "navigate", "go_to"} or (normalized == "new_tab" and target.strip()):
+        url = _normalize_url(target) if target.strip() else "chrome://newtab"
+        chrome_exe = _resolve_chrome_executable()
+        if chrome_exe:
+            _launch_detached([chrome_exe, url])
+        else:
+            webbrowser.open_new_tab(url)
+        logger.info("Browser opened URL in new tab: %s", url)
+        return f"Opened {target or 'a new tab'} in Chrome."
+
+    if normalized == "new_window" and target.strip():
+        url = _normalize_url(target)
+        chrome_exe = _resolve_chrome_executable()
+        if chrome_exe:
+            _launch_detached([chrome_exe, "--new-window", url])
+        else:
+            webbrowser.open_new(url)
+        logger.info("Browser opened URL in new window: %s", url)
+        return f"Opened {target} in a new browser window."
+
+    if not _ensure_browser_focused(prefer_chrome=True):
+        return "Could not find or launch a web browser."
+
+    shortcut_map: dict[str, tuple[tuple[str, ...], str]] = {
+        "new_tab": (("ctrl", "t"), "Opened a new browser tab."),
+        "new_window": (("ctrl", "n"), "Opened a new browser window."),
+        "incognito": (("ctrl", "shift", "n"), "Opened a new incognito window."),
+        "private_window": (("ctrl", "shift", "n"), "Opened a new private window."),
+        "close_tab": (("ctrl", "w"), "Closed the current browser tab."),
+        "reopen_tab": (("ctrl", "shift", "t"), "Reopened the last closed tab."),
+        "next_tab": (("ctrl", "tab"), "Switched to the next tab."),
+        "previous_tab": (("ctrl", "shift", "tab"), "Switched to the previous tab."),
+        "refresh": (("ctrl", "r"), "Refreshed the current tab."),
+        "reload": (("ctrl", "r"), "Reloaded the current tab."),
+    }
+
+    spec = shortcut_map.get(normalized)
+    if spec is None:
+        return f"Unsupported browser action '{action}'."
+
+    keys, message = spec
+    pyautogui.hotkey(*keys)
+    logger.info("Browser action '%s' executed via %s", normalized, "+".join(keys))
+    return message
+
+
+def window_action(action: str) -> str:
+    """Control Windows desktop windows and take screenshots.
+
+    Supported actions:
+    - 'new_window': Open a new window in the active app (Ctrl+N).
+    - 'minimize': Minimize the currently active window.
+    - 'maximize': Maximize the currently active window.
+    - 'close_window': Close the currently active window (Alt+F4).
+    - 'switch_window': Switch to the previous window (Alt+Tab).
+    - 'show_desktop': Minimize all windows to show the desktop (Win+D).
+    - 'snap_left': Snap the active window to the left half of the screen.
+    - 'snap_right': Snap the active window to the right half of the screen.
+    - 'screenshot': Capture a full-screen screenshot locally.
+
+    Args:
+        action: Window management action to perform.
+    """
+    normalized = action.strip().lower().replace("-", "_").replace(" ", "_")
+
+    if normalized == "screenshot":
+        SCREENSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = SCREENSHOTS_DIR / f"screenshot_{stamp}.png"
+        image = pyautogui.screenshot()
+        image.save(str(out_path))
+        logger.info("Saved screenshot to %s", out_path)
+        return f"Saved screenshot as {out_path.name}."
+
+    if normalized in {"minimize", "maximize"}:
+        try:
+            active = gw.getActiveWindow()
+            if active is not None:
+                if normalized == "minimize":
+                    active.minimize()
+                    return "Minimized the active window."
+                active.maximize()
+                return "Maximized the active window."
+        except Exception:
+            pass
+
+    hotkey_map: dict[str, tuple[tuple[str, ...], str]] = {
+        "new_window": (("ctrl", "n"), "Opened a new window."),
+        "minimize": (("win", "down"), "Minimized the active window."),
+        "maximize": (("win", "up"), "Maximized the active window."),
+        "close_window": (("alt", "f4"), "Closed the active window."),
+        "close": (("alt", "f4"), "Closed the active window."),
+        "switch_window": (("alt", "tab"), "Switched windows."),
+        "next_window": (("alt", "tab"), "Switched windows."),
+        "show_desktop": (("win", "d"), "Showing the desktop."),
+        "snap_left": (("win", "left"), "Snapped window to the left."),
+        "snap_right": (("win", "right"), "Snapped window to the right."),
+    }
+
+    spec = hotkey_map.get(normalized)
+    if spec is None:
+        return f"Unsupported window action '{action}'."
+
+    keys, message = spec
+    pyautogui.hotkey(*keys)
+    logger.info("Window action '%s' executed", normalized)
+    return message
+
+
+def type_text(text: str, press_enter: bool = False) -> str:
+    """Type or paste text into the currently focused window (for texting, notes, or forms).
+
+    Args:
+        text: The exact message or text to type into the active input box.
+        press_enter: Set True to press Enter after typing (e.g., to send a chat message).
+    """
+    if not text:
+        return "No text was provided to type."
+
+    try:
+        pyperclip.copy(text)
+        time.sleep(0.05)
+        pyautogui.hotkey("ctrl", "v")
+    except Exception:
+        pyautogui.write(text, interval=0.01)
+
+    if press_enter:
+        time.sleep(0.05)
+        pyautogui.press("enter")
+
+    logger.info("Typed text (%d chars, enter=%s)", len(text), press_enter)
+    return "Typed and sent the message." if press_enter else "Typed the text."
+
+
+def send_shortcut(keys: str) -> str:
+    """Press a keyboard shortcut in the currently active window (e.g., 'ctrl+c', 'ctrl+s').
+
+    Args:
+        keys: Plus-separated key names such as 'ctrl+c', 'ctrl+v', 'ctrl+z', 'ctrl+s', or 'enter'.
+    """
+    parts = [part.strip().lower() for part in keys.split("+") if part.strip()]
+    if not parts:
+        return "No keys specified."
+
+    if len(parts) == 1:
+        pyautogui.press(parts[0])
+    else:
+        pyautogui.hotkey(*parts)
+
+    logger.info("Sent keyboard shortcut: %s", "+".join(parts))
+    return f"Pressed {' + '.join(parts)}."
+
+
+def create_note(content: str, title: str = "", open_in_notepad: bool = False) -> str:
+    """Save a text note locally in the JARVIS notes folder (works offline).
+
+    Args:
+        content: Text content of the note.
+        title: Optional short filename/title for the note.
+        open_in_notepad: Whether to open the saved note in Notepad.
+    """
+    cleaned = content.strip()
+    if not cleaned:
+        return "Note content cannot be empty."
+
+    NOTES_DIR.mkdir(parents=True, exist_ok=True)
+    safe_title = re.sub(r"[^a-zA-Z0-9_-]+", "_", title.strip()).strip("_")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    filename = f"{safe_title}_{stamp}.txt" if safe_title else f"note_{stamp}.txt"
+    note_path = NOTES_DIR / filename
+    note_path.write_text(cleaned + "\n", encoding="utf-8")
+
+    if open_in_notepad:
+        _launch_detached(["notepad.exe", str(note_path)])
+
+    logger.info("Saved local note: %s", note_path)
+    return f"Saved note to {filename}."
 
 
 def search_web(query: str) -> str:
@@ -202,13 +529,13 @@ def search_web(query: str) -> str:
     cleaned = query.strip()
     if not cleaned:
         return "No search query was provided."
+    if not is_online():
+        return f"You are offline right now, so I cannot search Google for {cleaned}."
 
     url = f"https://www.google.com/search?q={urllib.parse.quote_plus(cleaned)}"
     opened = webbrowser.open(url, new=2)
     logger.info("Web search for '%s' -> opened=%s", cleaned, opened)
-    if opened:
-        return f"Opened Google search results for {cleaned}."
-    return f"Attempted to open Google search for {cleaned}."
+    return f"Opened Google search results for {cleaned}."
 
 
 def control_media(action: str) -> str:
@@ -260,11 +587,13 @@ def control_media(action: str) -> str:
 
 
 def get_system_status() -> str:
-    """Return current Windows CPU usage, RAM usage, and battery percentage."""
-    cpu_percent = psutil.cpu_percent(interval=0.5)
+    """Return current Windows CPU usage, RAM usage, disk space, and battery percentage."""
+    cpu_percent = psutil.cpu_percent(interval=0.4)
     memory = psutil.virtual_memory()
     ram_used_gb = memory.used / (1024**3)
     ram_total_gb = memory.total / (1024**3)
+    disk = psutil.disk_usage(str(BASE_DIR.anchor or "C:\\"))
+    disk_free_gb = disk.free / (1024**3)
 
     battery = psutil.sensors_battery()
     if battery is not None:
@@ -277,6 +606,7 @@ def get_system_status() -> str:
         f"CPU usage is {cpu_percent:.0f} percent. "
         f"RAM usage is {memory.percent:.0f} percent "
         f"({ram_used_gb:.1f} of {ram_total_gb:.1f} gigabytes used). "
+        f"Free disk space is {disk_free_gb:.0f} gigabytes. "
         f"{battery_text}"
     )
     logger.info("System status: %s", status)
@@ -294,6 +624,11 @@ def lock_pc() -> str:
 
 TOOLS = [
     open_application,
+    browser_action,
+    window_action,
+    type_text,
+    send_shortcut,
+    create_note,
     search_web,
     control_media,
     get_system_status,
@@ -302,7 +637,129 @@ TOOLS = [
 
 
 # ---------------------------------------------------------------------------
-# Voice Output (edge-tts + pygame.mixer)
+# Offline Command Router (zero-internet local intelligence)
+# ---------------------------------------------------------------------------
+
+def try_handle_offline_command(raw_command: str) -> str | None:
+    """Handle local Windows commands offline without calling the cloud AI.
+
+    Returns a spoken response string if matched, or None to fall through to Gemini.
+    """
+    cmd = raw_command.strip()
+    lower = cmd.lower()
+    if not lower:
+        return None
+
+    # Greetings & time/date
+    if lower in {"hello", "hi", "hey", "good morning", "good afternoon", "good evening"}:
+        return "Hello sir, I am ready."
+    if "what time" in lower or lower == "time":
+        return f"The time is {datetime.now().strftime('%I:%M %p').lstrip('0')}."
+    if "what date" in lower or "today's date" in lower or lower == "date":
+        return f"Today is {datetime.now().strftime('%A, %B %d, %Y')}."
+
+    # Browser tabs & windows
+    if any(p in lower for p in ("incognito", "private window")):
+        return browser_action("incognito")
+    if any(p in lower for p in ("new chrome tab", "new tab", "open tab", "open a tab")):
+        return browser_action("new_tab")
+    if any(p in lower for p in ("close tab", "close this tab")):
+        return browser_action("close_tab")
+    if any(p in lower for p in ("reopen tab", "reopen closed tab")):
+        return browser_action("reopen_tab")
+    if any(p in lower for p in ("next tab", "switch tab")):
+        return browser_action("next_tab")
+    if any(p in lower for p in ("previous tab", "last tab")):
+        return browser_action("previous_tab")
+    if any(p in lower for p in ("refresh page", "reload page", "refresh tab")):
+        return browser_action("refresh")
+    if any(p in lower for p in ("new chrome window", "new browser window")):
+        return browser_action("new_window")
+
+    # Window management & screenshots
+    if any(p in lower for p in ("new window", "open window", "open a window")):
+        return window_action("new_window")
+    if any(p in lower for p in ("take screenshot", "take a screenshot", "screenshot")):
+        return window_action("screenshot")
+    if "minimize" in lower:
+        return window_action("minimize")
+    if "maximize" in lower:
+        return window_action("maximize")
+    if any(p in lower for p in ("close window", "close this window")):
+        return window_action("close_window")
+    if any(p in lower for p in ("switch window", "next window")):
+        return window_action("switch_window")
+    if any(p in lower for p in ("show desktop", "hide all windows")):
+        return window_action("show_desktop")
+    if "snap left" in lower:
+        return window_action("snap_left")
+    if "snap right" in lower:
+        return window_action("snap_right")
+
+    # Texting / typing into active window
+    for prefix in ("send message ", "text ", "send text "):
+        if lower.startswith(prefix) and len(cmd) > len(prefix):
+            return type_text(cmd[len(prefix) :].strip(), press_enter=True)
+    for prefix in ("type ", "write "):
+        if lower.startswith(prefix) and len(cmd) > len(prefix):
+            return type_text(cmd[len(prefix) :].strip(), press_enter=False)
+
+    # Notes (offline)
+    for prefix in ("take a note ", "save note ", "note "):
+        if lower.startswith(prefix) and len(cmd) > len(prefix):
+            return create_note(cmd[len(prefix) :].strip(), open_in_notepad=True)
+
+    # Quick shortcuts
+    shortcut_phrases = {
+        "copy": "ctrl+c",
+        "paste": "ctrl+v",
+        "undo": "ctrl+z",
+        "save": "ctrl+s",
+        "select all": "ctrl+a",
+        "press enter": "enter",
+    }
+    if lower in shortcut_phrases:
+        return send_shortcut(shortcut_phrases[lower])
+
+    # System status, lock, media
+    if any(p in lower for p in ("system status", "battery", "cpu", "ram", "memory")):
+        return get_system_status()
+    if any(p in lower for p in ("lock pc", "lock my pc", "lock computer", "lock screen")):
+        return lock_pc()
+    if any(p in lower for p in ("volume up", "louder", "increase volume")):
+        return control_media("volume up")
+    if any(p in lower for p in ("volume down", "quieter", "decrease volume")):
+        return control_media("volume down")
+    if lower in {"mute", "unmute"} or "mute volume" in lower:
+        return control_media("mute")
+    if lower in {"play", "pause", "play pause", "resume"}:
+        return control_media("play pause")
+    if lower in {"next track", "next song"}:
+        return control_media("next")
+    if lower in {"previous track", "previous song"}:
+        return control_media("previous")
+
+    # Search web
+    for prefix in ("search for ", "search ", "google "):
+        if lower.startswith(prefix) and len(cmd) > len(prefix):
+            return search_web(cmd[len(prefix) :].strip())
+
+    # Open website or application
+    for prefix in ("open ", "launch "):
+        if lower.startswith(prefix) and len(cmd) > len(prefix):
+            target = cmd[len(prefix) :].strip()
+            target_lower = target.lower()
+            if target_lower in {"youtube", "gmail", "github", "whatsapp web", "google"} or "." in target_lower:
+                if not is_online():
+                    return f"You are offline, so I cannot open {target} in the browser."
+                return browser_action("open_url", target)
+            return open_application(target)
+
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Hybrid Voice Output (edge-tts online -> pyttsx3 SAPI5 offline fallback)
 # ---------------------------------------------------------------------------
 
 def sanitize_for_speech(text: str) -> str:
@@ -320,30 +777,49 @@ async def _synthesize_mp3(text: str, output_path: Path) -> None:
 
 
 class VoiceSpeaker:
-    """Plays synthesized speech through pygame.mixer."""
+    """Plays synthesized speech via edge-tts online or Windows SAPI5 offline."""
 
     def __init__(self) -> None:
         pygame.mixer.init()
+        self._sapi_engine = self._init_sapi_engine()
 
-    def speak(self, text: str) -> None:
-        """Synthesize and play spoken output synchronously."""
-        spoken = sanitize_for_speech(text)
-        if not spoken:
+    @staticmethod
+    def _init_sapi_engine():
+        try:
+            engine = pyttsx3.init()
+            engine.setProperty("rate", 175)
+            voices = engine.getProperty("voices") or []
+            male_voice = next(
+                (v for v in voices if "david" in v.name.lower()),
+                voices[0] if voices else None,
+            )
+            if male_voice is not None:
+                engine.setProperty("voice", male_voice.id)
+            return engine
+        except Exception:
+            logger.exception("Failed to initialize offline SAPI5 TTS engine")
+            return None
+
+    def _speak_offline(self, spoken: str) -> None:
+        if self._sapi_engine is None:
             return
+        self._sapi_engine.say(spoken)
+        self._sapi_engine.runAndWait()
 
-        logger.info("JARVIS: %s", spoken)
+    def _speak_online(self, spoken: str) -> bool:
         fd, temp_name = tempfile.mkstemp(prefix="jarvis_tts_", suffix=".mp3")
         os.close(fd)
         temp_path = Path(temp_name)
-
         try:
             asyncio.run(_synthesize_mp3(spoken, temp_path))
             pygame.mixer.music.load(str(temp_path))
             pygame.mixer.music.play()
             while pygame.mixer.music.get_busy():
                 time.sleep(0.05)
-        except Exception:
-            logger.exception("TTS playback failed")
+            return True
+        except Exception as exc:
+            logger.warning("Online edge-tts failed (%s); falling back to offline voice", exc)
+            return False
         finally:
             try:
                 pygame.mixer.music.stop()
@@ -354,10 +830,28 @@ class VoiceSpeaker:
                 temp_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            time.sleep(0.15)
+
+    def speak(self, text: str) -> None:
+        """Synthesize and play spoken output synchronously."""
+        spoken = sanitize_for_speech(text)
+        if not spoken:
+            return
+
+        logger.info("JARVIS: %s", spoken)
+        if is_online():
+            if not self._speak_online(spoken):
+                self._speak_offline(spoken)
+        else:
+            self._speak_offline(spoken)
+        time.sleep(0.15)
 
     def close(self) -> None:
-        """Shut down pygame mixer resources cleanly."""
+        """Shut down audio resources cleanly."""
+        try:
+            if self._sapi_engine is not None:
+                self._sapi_engine.stop()
+        except Exception:
+            pass
         try:
             pygame.mixer.quit()
         except Exception:
@@ -365,16 +859,11 @@ class VoiceSpeaker:
 
 
 # ---------------------------------------------------------------------------
-# Wake Word & Speech Recognition
+# Wake Word & Hybrid Speech Recognition (Google online + Vosk offline)
 # ---------------------------------------------------------------------------
 
 def extract_command(transcript: str) -> str | None:
-    """Check for the wake word 'jarvis' and strip it from the transcript.
-
-    Returns:
-        The remaining command string (possibly empty if only the wake word was spoken),
-        or None if the wake word was not detected.
-    """
+    """Check for the wake word 'jarvis' and strip it from the transcript."""
     match = re.search(rf"\b{WAKE_WORD}\b[\s,.:;!?-]*", transcript, flags=re.IGNORECASE)
     if not match:
         return None
@@ -382,28 +871,81 @@ def extract_command(transcript: str) -> str | None:
 
 
 class JarvisAssistant:
-    """Main JARVIS voice assistant controller."""
+    """Main JARVIS voice assistant controller with online + offline modes."""
 
-    def __init__(self, api_key: str) -> None:
-        self.client = genai.Client(api_key=api_key)
+    def __init__(self, api_key: str | None) -> None:
+        self.api_key = api_key
         self.model = GEMINI_MODEL
+        self.client = genai.Client(api_key=api_key) if api_key else None
         self.config = types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
             tools=TOOLS,
             temperature=0.6,
         )
-        self.chat = self._create_chat()
+        self.chat = self._create_chat() if self.client is not None else None
         self.speaker = VoiceSpeaker()
         self.recognizer = sr.Recognizer()
         self.recognizer.dynamic_energy_threshold = True
         self.recognizer.pause_threshold = 0.8
+        self.vosk_model = self._load_vosk_model()
+
+    @staticmethod
+    def _load_vosk_model() -> vosk.Model | None:
+        if not VOSK_MODEL_DIR.is_dir():
+            logger.warning("Offline Vosk model folder not found at %s", VOSK_MODEL_DIR)
+            return None
+        try:
+            vosk.SetLogLevel(-1)
+            model = vosk.Model(str(VOSK_MODEL_DIR))
+            logger.info("Loaded offline Vosk speech model from %s", VOSK_MODEL_DIR)
+            return model
+        except Exception:
+            logger.exception("Failed to load offline Vosk speech model")
+            return None
 
     def _create_chat(self):
+        if self.client is None:
+            return None
         return self.client.chats.create(model=self.model, config=self.config)
 
+    def _transcribe_vosk(self, audio: sr.AudioData) -> str | None:
+        if self.vosk_model is None:
+            return None
+        rec = vosk.KaldiRecognizer(self.vosk_model, 16000)
+        pcm_data = audio.get_raw_data(convert_rate=16000, convert_width=2)
+        rec.AcceptWaveform(pcm_data)
+        result = json.loads(rec.FinalResult())
+        text = result.get("text", "").strip()
+        return text or None
+
+    def _transcribe_audio(self, audio: sr.AudioData) -> str | None:
+        """Transcribe captured audio using Google online or Vosk offline."""
+        if is_online():
+            try:
+                return self.recognizer.recognize_google(audio)
+            except sr.UnknownValueError:
+                return None
+            except sr.RequestError as exc:
+                logger.warning("Google STT failed (%s); falling back to offline Vosk", exc)
+
+        return self._transcribe_vosk(audio)
+
     def process_command(self, command: str) -> str:
-        """Send a user command to Gemini and return the spoken reply."""
+        """Execute local commands offline or route general queries through Gemini."""
         logger.info("Command: %s", command)
+
+        # Offline-first mode when offline or without an API key
+        if not is_online() or self.chat is None:
+            offline_reply = try_handle_offline_command(command)
+            if offline_reply is not None:
+                return offline_reply
+            if not is_online():
+                return (
+                    "I am in offline mode. I can open apps, open new browser tabs or windows, "
+                    "type text, take screenshots, save notes, control media, check system status, or lock your PC."
+                )
+            return "Gemini API key is not configured for online questions, though offline PC commands work."
+
         try:
             response = self.chat.send_message(command)
             reply = (response.text or "").strip()
@@ -423,11 +965,12 @@ class JarvisAssistant:
                     reply = (response.text or "").strip()
                     return reply or "Done."
                 except Exception:
-                    logger.exception("Gemini fallback request failed; resetting chat session")
-                    self.chat = self._create_chat()
-                    return "Sorry, I ran into an error processing that request."
+                    pass
 
-            logger.exception("Gemini request failed; resetting chat session")
+            logger.warning("Gemini request failed (%s); trying local offline router", exc)
+            offline_reply = try_handle_offline_command(command)
+            if offline_reply is not None:
+                return offline_reply
             self.chat = self._create_chat()
             return "Sorry, I ran into an error processing that request."
 
@@ -456,31 +999,36 @@ class JarvisAssistant:
         timeout: float | None = None,
         phrase_time_limit: float = 10.0,
     ) -> str | None:
-        """Capture and transcribe one spoken phrase via Google Speech Recognition."""
+        """Capture and transcribe one spoken phrase (online or offline)."""
         try:
             audio = self.recognizer.listen(
                 source, timeout=timeout, phrase_time_limit=phrase_time_limit
             )
-            transcript = self.recognizer.recognize_google(audio)
-            logger.debug("Heard: %s", transcript)
+            transcript = self._transcribe_audio(audio)
+            if transcript:
+                logger.debug("Heard: %s", transcript)
             return transcript
         except sr.WaitTimeoutError:
             return None
-        except sr.UnknownValueError:
-            return None
-        except sr.RequestError as exc:
-            logger.warning("Speech recognition service error: %s", exc)
-            time.sleep(1.0)
+        except Exception as exc:
+            logger.warning("Audio capture/transcription error: %s", exc)
+            time.sleep(0.5)
             return None
 
     def run(self) -> None:
         """Continuously listen for the wake word and execute voice commands."""
-        logger.info("Starting JARVIS (model=%s, voice=%s)", self.model, TTS_VOICE)
+        mode = "online + offline ready" if is_online() else "offline mode"
+        logger.info("Starting JARVIS (%s, model=%s)", mode, self.model)
         try:
             with sr.Microphone() as source:
                 logger.info("Calibrating microphone for ambient noise...")
                 self.recognizer.adjust_for_ambient_noise(source, duration=1.0)
-                self._speak_while_mic_paused(source, "Jarvis is online and ready.")
+                greeting = (
+                    "Jarvis is online and ready."
+                    if is_online()
+                    else "Jarvis is ready in offline mode."
+                )
+                self._speak_while_mic_paused(source, greeting)
 
                 while True:
                     transcript = self._listen_once(
@@ -522,7 +1070,7 @@ class JarvisAssistant:
 
 
 def load_api_key() -> str | None:
-    """Load GEMINI_API_KEY from .env and verify it is configured."""
+    """Load GEMINI_API_KEY from .env if configured."""
     load_dotenv(dotenv_path=ENV_PATH)
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key or key == "your_gemini_api_key_here":
@@ -534,15 +1082,7 @@ def main() -> int:
     """Application entry point."""
     api_key = load_api_key()
     if not api_key:
-        message = (
-            "Gemini API key is not configured. "
-            f"Please set GEMINI_API_KEY in {ENV_PATH}."
-        )
-        logger.error(message)
-        speaker = VoiceSpeaker()
-        speaker.speak("Jarvis is missing a Gemini API key. Please add it to the env file.")
-        speaker.close()
-        return 1
+        logger.warning("GEMINI_API_KEY not configured; running local offline commands only.")
 
     assistant = JarvisAssistant(api_key=api_key)
     assistant.run()
