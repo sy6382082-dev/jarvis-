@@ -12,6 +12,8 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -52,3 +54,10 @@ jobs:
           name: jarvis-offline-android-apk
           path: dist/jarvis-offline-android.apk
           retention-days: 30
+
+      - name: Publish APK to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view v1.0.0-offline >/dev/null 2>&1 || gh release create v1.0.0-offline --title "JARVIS Offline Android v1.0.0" --notes "Offline-capable Android APK with bundled Vosk English speech model, Android TTS, offline phone controls, and optional Gemini AI mode."
+          gh release upload v1.0.0-offline dist/jarvis-offline-android.apk --clobber
