@@ -42,6 +42,8 @@ VOSK_MODEL_DIR = BASE_DIR / "models" / "vosk-model-small-en-us-0.15"
 NOTES_DIR = BASE_DIR / "notes"
 SCREENSHOTS_DIR = BASE_DIR / "screenshots"
 
+load_dotenv(dotenv_path=ENV_PATH)
+
 WAKE_WORD = "jarvis"
 TTS_VOICE = "en-US-ChristopherNeural"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
@@ -57,9 +59,13 @@ SYSTEM_INSTRUCTION = (
     "Keep every reply concise (1 to 3 short sentences). "
     "Use plain conversational text only with NO markdown symbols, asterisks, bullet points, "
     "backticks, or emojis. "
-    "Use your available local PC control tools whenever the user asks to open apps, open browser tabs "
-    "or windows, navigate websites, type or send text messages, manage windows, take screenshots, "
-    "create notes, search the web, control media or volume, check system status, or lock the PC."
+    "Always execute the matching local PC control tool immediately instead of asking unnecessary follow-ups. "
+    "Tool rules: "
+    "Use browser_action for opening new tabs, closing/switching/refreshing tabs, incognito windows, or websites. "
+    "Use window_action for closing, minimizing, maximizing, snapping, switching windows, showing desktop, or screenshots. "
+    "If the user says 'close this', call window_action('close_window'). "
+    "Use focus_application or open_application to switch to or open apps like Chrome, WhatsApp, Notepad, VS Code, or Explorer. "
+    "Use type_text (passing target_app when the user names an app like Notepad, WhatsApp, or Chrome) to type or send messages."
 )
 
 
@@ -150,23 +156,65 @@ def _launch_detached(cmd: list[str]) -> None:
     )
 
 
+def _force_focus_hwnd(hwnd: int) -> bool:
+    """Reliably bring a Windows window handle to the foreground."""
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    try:
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+
+        fg_hwnd = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        target_tid = user32.GetWindowThreadProcessId(hwnd, None)
+
+        if fg_tid and fg_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, fg_tid, True)
+        if target_tid and target_tid != cur_tid:
+            user32.AttachThreadInput(cur_tid, target_tid, True)
+        try:
+            user32.keybd_event(0x12, 0, 0, 0)
+            user32.keybd_event(0x12, 0, 2, 0)
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if fg_tid and fg_tid != cur_tid:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+            if target_tid and target_tid != cur_tid:
+                user32.AttachThreadInput(cur_tid, target_tid, False)
+
+        time.sleep(0.2)
+        return user32.GetForegroundWindow() == hwnd
+    except Exception:
+        logger.exception("Failed to focus hwnd=%s", hwnd)
+        return False
+
+
 def _focus_window_by_keyword(keyword: str) -> bool:
-    """Bring the first visible window matching keyword to the foreground."""
+    """Bring the first matching open window to the foreground."""
+    lowered = keyword.strip().lower()
+    if not lowered:
+        return False
     try:
         matches = [
             win
             for win in gw.getAllWindows()
-            if win.title and keyword.lower() in win.title.lower()
+            if win.title and lowered in win.title.lower()
         ]
         if not matches:
             return False
-        target = matches[0]
-        if target.isMinimized:
-            target.restore()
-        target.activate()
-        time.sleep(0.25)
-        return True
+        # Prefer visible non-minimized windows first, then any match.
+        matches.sort(key=lambda w: w.isMinimized)
+        for win in matches:
+            hwnd = getattr(win, "_hWnd", None)
+            if hwnd and _force_focus_hwnd(hwnd):
+                return True
+        return False
     except Exception:
+        logger.exception("Error finding window matching '%s'", keyword)
         return False
 
 
@@ -183,17 +231,44 @@ def _ensure_browser_focused(prefer_chrome: bool = True) -> bool:
     chrome_exe = _resolve_chrome_executable()
     if chrome_exe:
         _launch_detached([chrome_exe])
-        time.sleep(1.2)
-        _focus_window_by_keyword("chrome")
-        return True
+        time.sleep(1.3)
+        return _focus_window_by_keyword("chrome")
 
     try:
         os.startfile("msedge")
-        time.sleep(1.2)
-        _focus_window_by_keyword("edge")
-        return True
+        time.sleep(1.3)
+        return _focus_window_by_keyword("edge")
     except OSError:
         return False
+
+
+def list_open_windows() -> str:
+    """List titles of currently open Windows applications."""
+    titles = [
+        win.title.strip()
+        for win in gw.getAllWindows()
+        if win.title and win.title.strip() and win.title.strip() not in {"Program Manager", "Windows Input Experience"}
+    ]
+    if not titles:
+        return "No open application windows found."
+    return "Open windows: " + ", ".join(titles[:10])
+
+
+def focus_application(app_name: str) -> str:
+    """Bring an already-open application window to the foreground (or launch it if closed).
+
+    Args:
+        app_name: Window or application name (e.g., 'Chrome', 'WhatsApp', 'Notepad', 'VS Code').
+    """
+    cleaned = app_name.strip()
+    if not cleaned:
+        return "Please specify which application to focus."
+
+    if _focus_window_by_keyword(cleaned):
+        logger.info("Focused window matching '%s'", cleaned)
+        return f"Switched to {cleaned}."
+
+    return open_application(cleaned)
 
 
 def open_application(app_name: str) -> str:
@@ -340,32 +415,53 @@ def browser_action(action: str, target: str = "") -> str:
         target: Optional website name, URL, or query to open in the tab/window.
     """
     normalized = action.strip().lower().replace("-", "_").replace(" ", "_")
+    chrome_exe = _resolve_chrome_executable()
 
-    if normalized in {"open_url", "navigate", "go_to"} or (normalized == "new_tab" and target.strip()):
-        url = _normalize_url(target) if target.strip() else "chrome://newtab"
-        chrome_exe = _resolve_chrome_executable()
+    if normalized in {"open_url", "navigate", "go_to", "new_tab"}:
+        if normalized == "new_tab" and not target.strip():
+            if chrome_exe:
+                _launch_detached([chrome_exe, "chrome://newtab"])
+                time.sleep(0.3)
+                _focus_window_by_keyword("chrome")
+            else:
+                webbrowser.open_new_tab("about:blank")
+            logger.info("Opened new browser tab directly")
+            return "Opened a new browser tab."
+
+        url = _normalize_url(target)
         if chrome_exe:
             _launch_detached([chrome_exe, url])
         else:
             webbrowser.open_new_tab(url)
         logger.info("Browser opened URL in new tab: %s", url)
-        return f"Opened {target or 'a new tab'} in Chrome."
+        return f"Opened {target} in Chrome."
 
-    if normalized == "new_window" and target.strip():
-        url = _normalize_url(target)
-        chrome_exe = _resolve_chrome_executable()
+    if normalized == "new_window":
         if chrome_exe:
-            _launch_detached([chrome_exe, "--new-window", url])
-        else:
-            webbrowser.open_new(url)
-        logger.info("Browser opened URL in new window: %s", url)
-        return f"Opened {target} in a new browser window."
+            cmd = [chrome_exe, "--new-window"]
+            if target.strip():
+                cmd.append(_normalize_url(target))
+            _launch_detached(cmd)
+            time.sleep(0.3)
+            _focus_window_by_keyword("chrome")
+            return f"Opened {target} in a new Chrome window." if target.strip() else "Opened a new Chrome window."
+        if target.strip():
+            webbrowser.open_new(_normalize_url(target))
+            return f"Opened {target} in a new browser window."
+
+    if normalized in {"incognito", "private_window"} and chrome_exe:
+        cmd = [chrome_exe, "--incognito"]
+        if target.strip():
+            cmd.append(_normalize_url(target))
+        _launch_detached(cmd)
+        time.sleep(0.3)
+        _focus_window_by_keyword("chrome")
+        return "Opened a new Chrome incognito window."
 
     if not _ensure_browser_focused(prefer_chrome=True):
         return "Could not find or launch a web browser."
 
     shortcut_map: dict[str, tuple[tuple[str, ...], str]] = {
-        "new_tab": (("ctrl", "t"), "Opened a new browser tab."),
         "new_window": (("ctrl", "n"), "Opened a new browser window."),
         "incognito": (("ctrl", "shift", "n"), "Opened a new incognito window."),
         "private_window": (("ctrl", "shift", "n"), "Opened a new private window."),
@@ -450,47 +546,58 @@ def window_action(action: str) -> str:
     return message
 
 
-def type_text(text: str, press_enter: bool = False) -> str:
-    """Type or paste text into the currently focused window (for texting, notes, or forms).
+def type_text(text: str, press_enter: bool = False, target_app: str = "") -> str:
+    """Type or paste text into an application window (for texting, notes, or forms).
 
     Args:
         text: The exact message or text to type into the active input box.
         press_enter: Set True to press Enter after typing (e.g., to send a chat message).
+        target_app: Optional open application name to focus first (e.g., 'WhatsApp', 'Notepad', 'Chrome').
     """
     if not text:
         return "No text was provided to type."
 
+    if target_app.strip():
+        if not _focus_window_by_keyword(target_app):
+            open_application(target_app)
+            time.sleep(1.0)
+            _focus_window_by_keyword(target_app)
+
     try:
         pyperclip.copy(text)
-        time.sleep(0.05)
+        time.sleep(0.06)
         pyautogui.hotkey("ctrl", "v")
     except Exception:
         pyautogui.write(text, interval=0.01)
 
     if press_enter:
-        time.sleep(0.05)
+        time.sleep(0.06)
         pyautogui.press("enter")
 
-    logger.info("Typed text (%d chars, enter=%s)", len(text), press_enter)
+    logger.info("Typed text (%d chars, enter=%s, target=%s)", len(text), press_enter, target_app or "active")
     return "Typed and sent the message." if press_enter else "Typed the text."
 
 
-def send_shortcut(keys: str) -> str:
-    """Press a keyboard shortcut in the currently active window (e.g., 'ctrl+c', 'ctrl+s').
+def send_shortcut(keys: str, target_app: str = "") -> str:
+    """Press a keyboard shortcut in the active window or a target app (e.g., 'ctrl+c', 'ctrl+s').
 
     Args:
         keys: Plus-separated key names such as 'ctrl+c', 'ctrl+v', 'ctrl+z', 'ctrl+s', or 'enter'.
+        target_app: Optional open application name to focus first (e.g., 'Chrome', 'Notepad').
     """
     parts = [part.strip().lower() for part in keys.split("+") if part.strip()]
     if not parts:
         return "No keys specified."
+
+    if target_app.strip():
+        _focus_window_by_keyword(target_app)
 
     if len(parts) == 1:
         pyautogui.press(parts[0])
     else:
         pyautogui.hotkey(*parts)
 
-    logger.info("Sent keyboard shortcut: %s", "+".join(parts))
+    logger.info("Sent keyboard shortcut: %s (target=%s)", "+".join(parts), target_app or "active")
     return f"Pressed {' + '.join(parts)}."
 
 
@@ -624,6 +731,8 @@ def lock_pc() -> str:
 
 TOOLS = [
     open_application,
+    focus_application,
+    list_open_windows,
     browser_action,
     window_action,
     type_text,
@@ -685,8 +794,13 @@ def try_handle_offline_command(raw_command: str) -> str | None:
         return window_action("minimize")
     if "maximize" in lower:
         return window_action("maximize")
-    if any(p in lower for p in ("close window", "close this window")):
+    if any(p in lower for p in ("close window", "close this window", "close this")):
         return window_action("close_window")
+    if any(p in lower for p in ("list windows", "open windows", "what windows are open")):
+        return list_open_windows()
+    for prefix in ("switch to ", "focus ", "go to "):
+        if lower.startswith(prefix) and len(cmd) > len(prefix):
+            return focus_application(cmd[len(prefix) :].strip())
     if any(p in lower for p in ("switch window", "next window")):
         return window_action("switch_window")
     if any(p in lower for p in ("show desktop", "hide all windows")):
