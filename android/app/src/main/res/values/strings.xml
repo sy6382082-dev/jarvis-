@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">JARVIS</string>
+    <string name="subtitle_offline">Offline Voice + Gemini Hybrid Assistant</string>
+    <string name="wake_word_label">Wake Word ("Jarvis")</string>
+    <string name="hint_command">Type a command or say "Jarvis..."</string>
+    <string name="btn_send">Send</string>
+    <string name="btn_api_key">API Key</string>
+</resources>

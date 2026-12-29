@@ -1,0 +1,54 @@
+name: Build JARVIS Offline Android APK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "android/**"
+      - ".github/workflows/android-apk.yml"
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Download and bundle offline Vosk English speech model
+        run: |
+          mkdir -p /tmp/vosk android/app/src/main/assets/model-en-us
+          curl -fL "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip" -o /tmp/vosk/model.zip
+          unzip -q /tmp/vosk/model.zip -d /tmp/vosk
+          cp -r /tmp/vosk/vosk-model-small-en-us-0.15/* android/app/src/main/assets/model-en-us/
+          ls -la android/app/src/main/assets/model-en-us/
+
+      - name: Build Debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon
+
+      - name: Prepare APK artifact
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/jarvis-offline-android.apk
+          ls -lh dist/jarvis-offline-android.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jarvis-offline-android-apk
+          path: dist/jarvis-offline-android.apk
+          retention-days: 30

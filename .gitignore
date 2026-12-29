@@ -13,3 +13,11 @@ __pycache__/
 # Runtime logs and temporary TTS audio
 jarvis.log*
 *.mp3
+
+# Android build outputs and downloaded offline speech model
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/assets/model-en-us/
+*.apk
