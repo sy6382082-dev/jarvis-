@@ -8,3 +8,5 @@ google-genai>=1.0.0
 PyAutoGUI>=0.9.54
 psutil>=6.0.0
 python-dotenv>=1.0.0
+pystray>=0.19.5
+pillow>=10.0.0
