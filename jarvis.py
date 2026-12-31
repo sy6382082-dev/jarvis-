@@ -1,4 +1,4 @@
-"""JARVIS - Production-ready Windows desktop voice assistant (Online + Offline Hybrid)."""
+"""PinkMen - Production-ready Windows desktop voice assistant (Online + Offline Hybrid)."""
 
 from __future__ import annotations
 
@@ -46,7 +46,10 @@ SCREENSHOTS_DIR = BASE_DIR / "screenshots"
 
 load_dotenv(dotenv_path=ENV_PATH)
 
-WAKE_WORDS = ("jarvis", "जार्विस", "जरविस", "जर्विस", "जार्बिस")
+ASSISTANT_ALIASES = (
+    "pinkmen", "pink men", "pink-men",
+    "jarvis", "जार्विस", "जरविस", "जर्विस", "जार्बिस",
+)
 EN_TTS_VOICE = "en-US-ChristopherNeural"
 HI_TTS_VOICE = "hi-IN-MadhurNeural"
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
@@ -57,7 +60,8 @@ pyautogui.FAILSAFE = False
 pyautogui.PAUSE = 0.05
 
 SYSTEM_INSTRUCTION = (
-    "You are JARVIS, a helpful, intelligent Windows desktop voice assistant with full local PC control. "
+    "You are PinkMen, a helpful, intelligent Windows desktop voice assistant with full local PC control. "
+    "Jarvis is your supported legacy name, not your preferred name. "
     "You fluently understand English, Hindi (Devanagari), and Hinglish (Hindi written in Latin script). "
     "Reply in the same language the user uses: reply in natural Hindi (Devanagari script) if the user "
     "speaks Hindi or Hinglish, and reply in English if the user speaks English. "
@@ -1044,7 +1048,7 @@ class VoiceSpeaker:
         engine.runAndWait()
 
     def _speak_online(self, spoken: str) -> bool:
-        fd, temp_name = tempfile.mkstemp(prefix="jarvis_tts_", suffix=".mp3")
+        fd, temp_name = tempfile.mkstemp(prefix="pinkmen_tts_", suffix=".mp3")
         os.close(fd)
         temp_path = Path(temp_name)
         try:
@@ -1075,7 +1079,7 @@ class VoiceSpeaker:
         if not spoken:
             return
 
-        logger.info("JARVIS: %s", spoken)
+        logger.info("PINKMEN: %s", spoken)
         if is_online():
             if not self._speak_online(spoken):
                 self._speak_offline(spoken)
@@ -1097,20 +1101,20 @@ class VoiceSpeaker:
 
 
 # ---------------------------------------------------------------------------
-# Wake Word & Hybrid Speech Recognition (English + Hindi, Online + Offline)
+# Alias & Hybrid Speech Recognition (English + Hindi, Online + Offline)
 # ---------------------------------------------------------------------------
 
-def extract_command(transcript: str) -> str | None:
-    """Check for English/Hindi wake word ('jarvis' / 'जार्विस') and strip it."""
-    wake_pattern = "|".join(re.escape(w) for w in WAKE_WORDS)
-    match = re.search(rf"(?:^|\s)(?:{wake_pattern})(?:[\s,.:;!?-]+|$)", transcript, flags=re.IGNORECASE)
+def strip_assistant_alias(transcript: str) -> str:
+    """Strip PinkMen/Jarvis only when used as a leading assistant alias."""
+    aliases = "|".join(re.escape(alias) for alias in sorted(ASSISTANT_ALIASES, key=len, reverse=True))
+    match = re.match(rf"^(?:{aliases})(?:[\s,.:;!?-]+|$)", transcript.strip(), flags=re.IGNORECASE)
     if not match:
-        return None
-    return transcript[match.end() :].strip()
+        return transcript.strip()
+    return transcript.strip()[match.end():].strip()
 
 
 class JarvisAssistant:
-    """Main JARVIS voice assistant controller with Desktop UI, Hindi/English & Offline modes."""
+    """Main PinkMen voice assistant controller with Desktop UI, Hindi/English & Offline modes."""
 
     def __init__(self, api_key: str | None, ui=None) -> None:
         global _ACTIVE_ASSISTANT
@@ -1259,8 +1263,7 @@ class JarvisAssistant:
         cleaned = command.strip()
         if not cleaned:
             return
-        stripped = extract_command(cleaned)
-        final_cmd = stripped if stripped else cleaned
+        final_cmd = strip_assistant_alias(cleaned)
 
         with self._action_lock:
             if self.ui is not None:
@@ -1269,7 +1272,7 @@ class JarvisAssistant:
                 self.ui.post_status("Thinking...", "#FFB020")
             reply = self.process_command(final_cmd)
             if self.ui is not None:
-                self.ui.post_log("JARVIS", reply)
+                self.ui.post_log("PINKMEN", reply)
                 self.ui.post_status("Speaking...", "#00D4FF")
             self.speaker.speak(reply)
             if self.ui is not None and not self.stop_event.is_set():
@@ -1277,7 +1280,7 @@ class JarvisAssistant:
                 self.ui.post_status(status, "#FFB020" if self.mic_paused else "#00D4FF")
 
     def _speak_while_mic_paused(self, source: sr.Microphone, text: str) -> None:
-        """Pause microphone capture while speaking so JARVIS never hears its own TTS."""
+        """Pause microphone capture while speaking so PinkMen never hears its own TTS."""
         stream = getattr(getattr(source, "stream", None), "pyaudio_stream", None)
         if stream is not None:
             try:
@@ -1318,10 +1321,10 @@ class JarvisAssistant:
             return None
 
     def run(self) -> None:
-        """Continuously listen for the wake word and execute voice commands."""
+        """Continuously listen and execute every valid spoken command."""
         online = is_online()
         mode = "online + offline ready" if online else "offline mode"
-        logger.info("Starting JARVIS (%s, model=%s, lang=%s)", mode, self.model, self.language_mode)
+        logger.info("Starting PinkMen with Jarvis compatibility (%s, model=%s, lang=%s)", mode, self.model, self.language_mode)
 
         try:
             with sr.Microphone() as source:
@@ -1331,13 +1334,13 @@ class JarvisAssistant:
                 logger.info("Calibrating microphone for ambient noise...")
                 self.recognizer.adjust_for_ambient_noise(source, duration=1.0)
                 greeting = (
-                    "Jarvis is online and ready."
+                    "PinkMen is online and ready."
                     if online
-                    else "Jarvis is ready in offline mode."
+                    else "PinkMen is ready in offline mode."
                 )
                 with self._action_lock:
                     if self.ui is not None:
-                        self.ui.post_log("JARVIS", greeting)
+                        self.ui.post_log("PINKMEN", greeting)
                         self.ui.post_status("Speaking...", "#00D4FF")
                     self._speak_while_mic_paused(source, greeting)
 
@@ -1360,32 +1363,15 @@ class JarvisAssistant:
                     if not transcript or self.stop_event.is_set():
                         continue
 
-                    command = extract_command(transcript)
-                    if command is None:
-                        continue
-
-                    if not command:
-                        with self._action_lock:
-                            ack = "जी?" if self.language_mode == "hi" else "Yes?"
-                            if self.ui is not None:
-                                self.ui.post_log("JARVIS", ack)
-                            self._speak_while_mic_paused(source, ack)
-                        follow_up = self._listen_once(
-                            source, timeout=6.0, phrase_time_limit=12.0
-                        )
-                        if not follow_up:
-                            continue
-                        stripped = extract_command(follow_up)
-                        command = stripped if stripped else follow_up.strip()
-
+                    command = strip_assistant_alias(transcript)
                     if not command:
                         continue
 
-                    if command.lower() in {"exit", "quit", "go to sleep", "shut down jarvis", "बंद हो जाओ"}:
+                    if command.lower() in {"exit", "quit", "go to sleep", "shut down jarvis", "shut down pinkmen", "बंद हो जाओ"}:
                         with self._action_lock:
                             bye = "Going offline. Goodbye."
                             if self.ui is not None:
-                                self.ui.post_log("JARVIS", bye)
+                                self.ui.post_log("PINKMEN", bye)
                             self._speak_while_mic_paused(source, bye)
                         if self.ui is not None:
                             self.ui.post_quit()
@@ -1397,16 +1383,16 @@ class JarvisAssistant:
                             self.ui.post_status("Thinking...", "#FFB020")
                         reply = self.process_command(command)
                         if self.ui is not None:
-                            self.ui.post_log("JARVIS", reply)
+                            self.ui.post_log("PINKMEN", reply)
                             self.ui.post_status("Speaking...", "#00D4FF")
                         self._speak_while_mic_paused(source, reply)
         except KeyboardInterrupt:
-            logger.info("JARVIS stopped by keyboard interrupt.")
+            logger.info("PinkMen stopped by keyboard interrupt.")
         except Exception:
-            logger.exception("Fatal error in JARVIS main loop")
+            logger.exception("Fatal error in PinkMen main loop")
         finally:
             self.speaker.close()
-            logger.info("JARVIS shut down cleanly.")
+            logger.info("PinkMen shut down cleanly.")
 
 
 def load_api_key() -> str | None:

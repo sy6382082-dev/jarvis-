@@ -1,4 +1,4 @@
-"""Desktop Assistant HUD window and Windows System Tray UI for JARVIS."""
+"""Desktop Assistant HUD window and Windows System Tray UI for PinkMen."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ TEXT_MUTED = "#8FA3BF"
 
 
 def _create_tray_image() -> Image.Image:
-    """Draw a crisp JARVIS arc-reactor icon for the Windows system tray."""
+    """Draw a crisp PinkMen arc-reactor icon for the Windows system tray."""
     size = 64
     img = Image.new("RGBA", (size, size), (8, 13, 22, 255))
     draw = ImageDraw.Draw(img)
@@ -59,7 +59,7 @@ class JarvisDesktopApp:
         self._history_index = 0
 
         self.root = tk.Tk()
-        self.root.title("J.A.R.V.I.S. Desktop Assistant")
+        self.root.title("PinkMen Desktop Assistant")
         self.root.configure(bg=BG_DARK)
         self.root.attributes("-topmost", True)
         self.root.resizable(True, True)
@@ -72,7 +72,7 @@ class JarvisDesktopApp:
         pos_y = max(20, screen_h - height - 72)
         self.root.geometry(f"{width}x{height}+{pos_x}+{pos_y}")
 
-        # Closing window hides to System Tray instead of killing JARVIS.
+        # Closing window hides to System Tray instead of killing PinkMen.
         self.root.protocol("WM_DELETE_WINDOW", self.hide_window)
 
         self._build_ui(initial_language)
@@ -97,7 +97,7 @@ class JarvisDesktopApp:
 
         tk.Label(
             title_row,
-            text="J.A.R.V.I.S.",
+            text="PINKMEN",
             bg=BG_DARK,
             fg=CYAN,
             font=("Segoe UI", 14, "bold"),
@@ -239,7 +239,7 @@ class JarvisDesktopApp:
             font=("Segoe UI", 10),
         )
         self.cmd_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=8, padx=(0, 8))
-        self.cmd_entry.insert(0, "Ask JARVIS or type a command...")
+        self.cmd_entry.insert(0, "Ask PinkMen or type a command...")
         self.cmd_entry.configure(fg=TEXT_MUTED)
         self.cmd_entry.bind("<FocusIn>", self._clear_entry_placeholder)
         self.cmd_entry.bind("<FocusOut>", self._restore_entry_placeholder)
@@ -284,7 +284,7 @@ class JarvisDesktopApp:
 
     def _start_tray(self) -> None:
         menu = pystray.Menu(
-            pystray.MenuItem("Show / Hide JARVIS", lambda _i, _m: self.post_toggle_window(), default=True),
+            pystray.MenuItem("Show / Hide PinkMen", lambda _i, _m: self.post_toggle_window(), default=True),
             pystray.MenuItem(
                 "Language",
                 pystray.Menu(
@@ -294,9 +294,9 @@ class JarvisDesktopApp:
                 ),
             ),
             pystray.MenuItem("Pause / Resume Mic", lambda _i, _m: self._events.put(("toggle_mic", None))),
-            pystray.MenuItem("Quit JARVIS", lambda _i, _m: self._events.put(("quit", None))),
+            pystray.MenuItem("Quit PinkMen", lambda _i, _m: self._events.put(("quit", None))),
         )
-        self._tray_icon = pystray.Icon("JARVIS", _create_tray_image(), "JARVIS Desktop Assistant", menu)
+        self._tray_icon = pystray.Icon("PINKMEN", _create_tray_image(), "PinkMen Desktop Assistant (Jarvis compatible)", menu)
         threading.Thread(target=self._tray_icon.run, daemon=True).start()
 
     def _tray_set_lang(self, lang: str) -> None:
@@ -316,13 +316,13 @@ class JarvisDesktopApp:
         self.set_mic_paused(paused)
 
     def _clear_entry_placeholder(self, _event=None) -> None:
-        if self.cmd_entry.get() == "Ask JARVIS or type a command...":
+        if self.cmd_entry.get() == "Ask PinkMen or type a command...":
             self.cmd_entry.delete(0, tk.END)
             self.cmd_entry.configure(fg=TEXT_PRIMARY)
 
     def _restore_entry_placeholder(self, _event=None) -> None:
         if not self.cmd_entry.get().strip():
-            self.cmd_entry.insert(0, "Ask JARVIS or type a command...")
+            self.cmd_entry.insert(0, "Ask PinkMen or type a command...")
             self.cmd_entry.configure(fg=TEXT_MUTED)
 
     def _focus_command_entry(self) -> None:
@@ -348,7 +348,7 @@ class JarvisDesktopApp:
 
     def _submit_entry(self) -> None:
         text = self.cmd_entry.get().strip()
-        if not text or text == "Ask JARVIS or type a command...":
+        if not text or text == "Ask PinkMen or type a command...":
             return
         self._command_history.append(text)
         self._history_index = len(self._command_history)
@@ -439,7 +439,7 @@ class JarvisDesktopApp:
         tag = "sys"
         if speaker == "YOU":
             tag = "user"
-        elif speaker == "JARVIS":
+        elif speaker in {"JARVIS", "PINKMEN"}:
             tag = "jarvis"
 
         self.log_box.configure(state=tk.NORMAL)

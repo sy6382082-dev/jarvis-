@@ -34,7 +34,8 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     private var voskModel: Model? = null
     private var speechService: SpeechService? = null
     private var isListening = false
-    private var awaitingFollowUp = false
+    private var lastProcessedTranscript = ""
+    private var lastProcessedAt = 0L
 
     private val micPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -62,7 +63,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
 
         setupUi()
         refreshNetworkBadge()
-        appendLog("JARVIS", "Booting offline speech engine...")
+        appendLog("PINKMEN", "Booting offline speech engine... Jarvis compatibility is enabled.")
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             == PackageManager.PERMISSION_GRANTED
@@ -103,7 +104,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
                 voskModel = OfflineModelManager.loadModel(this@MainActivity)
                 binding.statusBadge.text = "Offline voice model ready"
                 binding.micButton.isEnabled = true
-                appendLog("JARVIS", "Offline voice model loaded. Tap Start Listening and say \"Jarvis\".")
+                appendLog("PINKMEN", "Offline voice model loaded. Tap Start Listening; any phrase works, or use PinkMen or Jarvis.")
                 startListening()
             } catch (e: Exception) {
                 binding.statusBadge.text = "Failed to load offline model: ${e.message}"
@@ -169,37 +170,28 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     }
 
     private fun handleVoiceTranscript(transcript: String) {
-        val wakeWordEnabled = binding.wakeWordSwitch.isChecked
-        val command: String? = if (!wakeWordEnabled || awaitingFollowUp) {
-            awaitingFollowUp = false
-            stripWakeWord(transcript) ?: transcript
-        } else {
-            stripWakeWord(transcript)
-        }
+        val command = stripAssistantAlias(transcript)
+        if (command.isBlank()) return
 
-        if (command == null) return
+        val now = System.currentTimeMillis()
+        val normalized = command.lowercase().trim()
+        if (normalized == lastProcessedTranscript && now - lastProcessedAt < 1500) return
 
-        if (command.isBlank()) {
-            awaitingFollowUp = true
-            respond("Yes?")
-            return
-        }
-
+        lastProcessedTranscript = normalized
+        lastProcessedAt = now
         processCommand(command)
     }
 
-    private fun stripWakeWord(transcript: String): String? {
-        val regex = Regex("\\bjarvis\\b[\\s,.:;!?-]*", RegexOption.IGNORE_CASE)
-        val match = regex.find(transcript) ?: return null
-        return transcript.substring(match.range.last + 1).trim()
+    private fun stripAssistantAlias(transcript: String): String {
+        val regex = Regex("^(pink[\\s-]*men|jarvis|जार्विस|जरविस|जर्विस|जार्बिस)[\\s,.:;!?-]*", RegexOption.IGNORE_CASE)
+        return regex.replace(transcript.trim(), "").trim()
     }
 
     private fun submitTypedCommand() {
         val text = binding.commandInput.text?.toString()?.trim().orEmpty()
         if (text.isEmpty()) return
         binding.commandInput.setText("")
-        val stripped = stripWakeWord(text)
-        processCommand(if (stripped != null && stripped.isNotBlank()) stripped else text)
+        processCommand(stripAssistantAlias(text))
     }
 
     private fun processCommand(command: String) {
@@ -229,7 +221,7 @@ class MainActivity : AppCompatActivity(), RecognitionListener {
     }
 
     private fun respond(reply: String) {
-        appendLog("JARVIS", reply)
+        appendLog("PINKMEN", reply)
         speaker.speak(reply)
     }
 

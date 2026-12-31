@@ -112,6 +112,6 @@ class GeminiClient {
         private const val PRIMARY_MODEL = "gemini-3.5-flash-lite"
         private const val FALLBACK_MODEL = "gemini-2.5-flash"
         private const val SYSTEM_INSTRUCTION =
-            "You are JARVIS, a helpful Android voice assistant. Keep replies short, 1 to 3 sentences, plain spoken text with no markdown or emojis."
+            "You are PinkMen, a helpful Android voice assistant. Jarvis is your supported legacy name, not your preferred name. Keep replies short, 1 to 3 sentences, plain spoken text with no markdown or emojis."
     }
 }

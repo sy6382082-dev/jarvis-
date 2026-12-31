@@ -44,7 +44,7 @@ class DeviceControlTools(private val context: Context) {
                 "Hello sir. I am online and ready to help."
 
             cmd.contains("who are you") || cmd.contains("your name") ->
-                "I am Jarvis, your offline capable Android assistant."
+                "I am PinkMen, your offline capable Android assistant. Jarvis is also supported as a legacy name."
 
             cmd.contains("time") && !cmd.contains("timer") -> {
                 val now = SimpleDateFormat("h:mm a", Locale.US).format(Date())
