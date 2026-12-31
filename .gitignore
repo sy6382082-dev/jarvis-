@@ -2,8 +2,11 @@
 venv/
 .venv/
 
-# Environment secrets
+# Environment secrets and local configuration
 .env
+.env.*
+!.env.example
+*.local
 
 # Python cache
 __pycache__/

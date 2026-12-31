@@ -106,15 +106,33 @@ def is_offline_forced() -> bool:
     return os.getenv("JARVIS_OFFLINE_ONLY", "").strip().lower() in {"1", "true", "yes"}
 
 
+_NETWORK_STATE_LOCK = threading.Lock()
+_NETWORK_STATE: tuple[float, bool] | None = None
+_NETWORK_CACHE_SECONDS = 5.0
+
+
 def is_online(timeout: float = 1.0) -> bool:
-    """Check quickly whether internet access to Google endpoints is reachable."""
+    """Check internet access, with a short cache for repeated UI and voice checks."""
+    global _NETWORK_STATE
     if is_offline_forced():
         return False
+
+    now = time.monotonic()
+    with _NETWORK_STATE_LOCK:
+        if _NETWORK_STATE is not None:
+            checked_at, result = _NETWORK_STATE
+            if now - checked_at < _NETWORK_CACHE_SECONDS:
+                return result
+
     try:
         with socket.create_connection(("generativelanguage.googleapis.com", 443), timeout=timeout):
-            return True
+            result = True
     except OSError:
-        return False
+        result = False
+
+    with _NETWORK_STATE_LOCK:
+        _NETWORK_STATE = (now, result)
+    return result
 
 
 # ---------------------------------------------------------------------------

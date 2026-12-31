@@ -55,6 +55,8 @@ class JarvisDesktopApp:
         self._always_on_top = True
         self._tray_icon: pystray.Icon | None = None
         self._is_closing = False
+        self._command_history: list[str] = []
+        self._history_index = 0
 
         self.root = tk.Tk()
         self.root.title("J.A.R.V.I.S. Desktop Assistant")
@@ -237,7 +239,15 @@ class JarvisDesktopApp:
             font=("Segoe UI", 10),
         )
         self.cmd_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=8, padx=(0, 8))
+        self.cmd_entry.insert(0, "Ask JARVIS or type a command...")
+        self.cmd_entry.configure(fg=TEXT_MUTED)
+        self.cmd_entry.bind("<FocusIn>", self._clear_entry_placeholder)
+        self.cmd_entry.bind("<FocusOut>", self._restore_entry_placeholder)
         self.cmd_entry.bind("<Return>", lambda _e: self._submit_entry())
+        self.cmd_entry.bind("<Up>", lambda _e: self._history_previous())
+        self.cmd_entry.bind("<Down>", lambda _e: self._history_next())
+        self.root.bind("<Control-l>", lambda _e: self._focus_command_entry())
+        self.root.bind("<Escape>", lambda _e: self.hide_window())
 
         tk.Button(
             bottom,
@@ -305,11 +315,45 @@ class JarvisDesktopApp:
         paused = self.on_toggle_mic()
         self.set_mic_paused(paused)
 
+    def _clear_entry_placeholder(self, _event=None) -> None:
+        if self.cmd_entry.get() == "Ask JARVIS or type a command...":
+            self.cmd_entry.delete(0, tk.END)
+            self.cmd_entry.configure(fg=TEXT_PRIMARY)
+
+    def _restore_entry_placeholder(self, _event=None) -> None:
+        if not self.cmd_entry.get().strip():
+            self.cmd_entry.insert(0, "Ask JARVIS or type a command...")
+            self.cmd_entry.configure(fg=TEXT_MUTED)
+
+    def _focus_command_entry(self) -> None:
+        self.cmd_entry.focus_set()
+        self._clear_entry_placeholder()
+
+    def _history_previous(self) -> None:
+        if not self._command_history:
+            return
+        self._history_index = max(0, self._history_index - 1)
+        self._clear_entry_placeholder()
+        self.cmd_entry.delete(0, tk.END)
+        self.cmd_entry.insert(0, self._command_history[self._history_index])
+
+    def _history_next(self) -> None:
+        if not self._command_history:
+            return
+        self._history_index = min(len(self._command_history), self._history_index + 1)
+        self._clear_entry_placeholder()
+        self.cmd_entry.delete(0, tk.END)
+        if self._history_index < len(self._command_history):
+            self.cmd_entry.insert(0, self._command_history[self._history_index])
+
     def _submit_entry(self) -> None:
         text = self.cmd_entry.get().strip()
-        if not text:
+        if not text or text == "Ask JARVIS or type a command...":
             return
+        self._command_history.append(text)
+        self._history_index = len(self._command_history)
         self.cmd_entry.delete(0, tk.END)
+        self._restore_entry_placeholder()
         self._submit_command(text)
 
     def _submit_command(self, text: str) -> None:
@@ -347,6 +391,7 @@ class JarvisDesktopApp:
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
+        self._focus_command_entry()
 
     def hide_window(self) -> None:
         self.root.withdraw()
@@ -402,6 +447,8 @@ class JarvisDesktopApp:
             self.log_box.insert(tk.END, "\n\n")
         self.log_box.insert(tk.END, f"{speaker}: ", tag)
         self.log_box.insert(tk.END, message)
+        if int(self.log_box.index("end-1c").split(".")[0]) > 300:
+            self.log_box.delete("1.0", "101.0")
         self.log_box.see(tk.END)
         self.log_box.configure(state=tk.DISABLED)
 
